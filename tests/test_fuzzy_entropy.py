@@ -26,6 +26,38 @@ def _brute_fuzzy(series, m, tolerance, n):
     return -math.log(phi(m + 1) / phi(m))
 
 
+def _brute_fuzzy_log(series, m, tolerance, n):
+    """Log-domain reference FuzzyEn (log-sum-exp), safe when kernels underflow.
+
+    Uses the same centred-template, Chebyshev-distance and aligned-vector
+    convention as `_brute_fuzzy`, but accumulates ``log(exp(-(d/r)**n))`` with a
+    max-shifted log-sum-exp so arbitrarily tight tolerances stay finite.
+    """
+    series = np.asarray(series, dtype=float)
+    count = len(series) - m
+
+    def log_phi(length):
+        if length == 1:
+            return 0.0
+        vectors = [series[i : i + length] - np.mean(series[i : i + length]) for i in range(count)]
+        log_sims = []
+        for i in range(count):
+            for j in range(i + 1, count):
+                d = np.max(np.abs(vectors[i] - vectors[j])) / tolerance
+                with np.errstate(over="ignore", invalid="ignore"):
+                    q = d**n
+                log_sims.append(-q if np.isfinite(q) else -math.inf)
+        log_sims = np.asarray(log_sims, dtype=float)
+        finite = np.isfinite(log_sims)
+        if not np.any(finite):
+            return -math.inf
+        shift = float(np.max(log_sims[finite]))
+        log_sum = shift + math.log(float(np.sum(np.exp(log_sims - shift))))
+        return log_sum - math.log(log_sims.size)
+
+    return log_phi(m) - log_phi(m + 1)
+
+
 class TestFuzzyEntropy(unittest.TestCase):
     def test_fuzzy_entropy_basic(self):
         """Return finite fuzzy entropy with explicit and default tolerance."""
@@ -101,10 +133,28 @@ class TestFuzzyEntropy(unittest.TestCase):
         self.assertGreater(fe, 1.5)
 
     def test_fuzzy_entropy_vanished_similarity_warning(self):
-        """Warn and return NaN when fuzzy similarities vanish."""
+        """Warn and return NaN only when similarities are beyond float range.
+
+        A merely tight tolerance no longer loses the statistic: the entropy is
+        evaluated in the log domain, so even the extreme five-point series with
+        ``tolerance=1e-12`` (whose kernels all underflow in direct float
+        arithmetic) yields the finite definition value. NaN is reserved for
+        parameters so extreme that the log-similarities themselves overflow
+        and no finite float entropy exists.
+        """
         extreme_ts = [1.0, 1000.0, 100000.0, 10000000.0, 1000000000.0]
+
+        # The historical underflow case is now recovered as a finite value that
+        # agrees with a stable log-domain reference.
+        fe = ent.fuzzy_entropy(extreme_ts, sample_length=1, tolerance=1e-12, n=2)
+        self.assertTrue(np.isfinite(fe))
+        expected = _brute_fuzzy_log(extreme_ts, 1, 1e-12, 2)
+        np.testing.assert_allclose(fe, expected, rtol=1e-8)
+
+        # Beyond floating-point representation (distance powers overflow): the
+        # clear NaN boundary with a RuntimeWarning is still provided.
         with self.assertWarns(RuntimeWarning):
-            fe = ent.fuzzy_entropy(extreme_ts, sample_length=1, tolerance=1e-12, n=2)
+            fe = ent.fuzzy_entropy(extreme_ts, sample_length=1, tolerance=1e-300, n=2)
         self.assertTrue(np.isnan(fe))
 
     def test_fuzzy_entropy_input_types(self):

@@ -871,6 +871,102 @@ def _compute_phi(cent_T, exponent, chunk_size=32):
     return total / n_pairs
 
 
+def _compute_log_phi(cent_T, exponent, chunk_size=32):
+    """Compute the logarithm of the mean fuzzy similarity in a numerically stable way.
+
+    This is the log-domain counterpart of :func:`_compute_phi`: instead of
+    materializing ``exp(-d ** exponent)`` (which underflows to zero once the
+    scaled distance is large, turning the mean into exactly zero and the final
+    entropy into NaN), the per-pair log-similarities ``-d ** exponent`` are
+    combined with a chunked log-sum-exp reduction.
+
+    The pair enumeration, Chebyshev distance, exponent convention and the
+    exclusion of self-/double-counted pairs are identical to ``_compute_phi``.
+
+    Parameters
+    ----------
+    cent_T : np.ndarray or None
+        Output of `_prepare_centered_T`.
+    exponent : int or float
+        Power of the exponential membership function, exp(-d ** exponent).
+    chunk_size : int, optional
+        Number of rows processed at once. Does not change the result.
+
+    Returns
+    -------
+    log_phi : float
+        ``log(mean of exp(-d ** exponent) over unordered distinct pairs)``.
+        Returns ``0.0`` (i.e. log(1)) when ``cent_T is None`` (order == 1).
+        Returns ``-inf`` when every pair similarity is beyond floating-point
+        representation.
+
+    """
+    if cent_T is None:
+        return 0.0
+
+    m_eff, n_vec = cent_T.shape
+    n_pairs = n_vec * (n_vec - 1) // 2
+
+    # triu_mask[r, c] is True when c >= r, i.e. when the column vector comes after the row vector
+    triu_mask = np.triu(np.ones((chunk_size, chunk_size - 1), dtype=np.bool_))
+    flat_logsim = np.empty(chunk_size * (n_vec - 1))
+    flat_tmp = np.empty(chunk_size * (n_vec - 1)) if m_eff > 1 else None
+
+    # Running log-sum of all pair kernels processed so far.
+    log_sum = -np.inf
+
+    for start in range(0, n_vec - 1, chunk_size):
+        end = min(start + chunk_size, n_vec - 1)
+        b_len = end - start
+        w_len = n_vec - start - 1
+        size = b_len * w_len
+
+        logsim_1d = flat_logsim[:size]
+        logsim = logsim_1d.reshape(b_len, w_len)
+        np.subtract(cent_T[0, start:end, None], cent_T[0, start + 1 :], out=logsim)
+
+        if m_eff > 1:
+            # chebyshev distance: running maximum of the absolute coordinate differences
+            np.abs(logsim_1d, out=logsim_1d)
+            tmp_1d = flat_tmp[:size]
+            tmp = tmp_1d.reshape(b_len, w_len)
+            for k in range(1, m_eff):
+                np.subtract(cent_T[k, start:end, None], cent_T[k, start + 1 :], out=tmp)
+                np.abs(tmp_1d, out=tmp_1d)
+                np.maximum(logsim_1d, tmp_1d, out=logsim_1d)
+        elif exponent != 2:
+            np.abs(logsim_1d, out=logsim_1d)
+
+        if exponent == 2:
+            np.square(logsim_1d, out=logsim_1d)
+        elif exponent != 1:
+            np.power(logsim_1d, exponent, out=logsim_1d)
+
+        # log-similarity is -d ** exponent; non-finite results (power overflow or
+        # inf-inf distances) mean the kernel is zero and must not poison the reduction.
+        np.negative(logsim_1d, out=logsim_1d)
+        logsim_1d[~np.isfinite(logsim_1d)] = -np.inf
+
+        # mark self- and double-counted pairs as absent (log-kernel = -inf)
+        if b_len > 1:
+            invalid = ~triu_mask[:b_len, : b_len - 1]
+            logsim[:, : b_len - 1][invalid] = -np.inf
+
+        # Chunk-wise log-sum-exp with the chunk maximum as shift.
+        chunk_max = float(np.max(logsim_1d))
+        if not np.isfinite(chunk_max):
+            continue
+        np.subtract(logsim_1d, chunk_max, out=logsim_1d)
+        np.exp(logsim_1d, out=logsim_1d)
+        chunk_log_sum = chunk_max + math.log(float(np.sum(logsim_1d)))
+        log_sum = np.logaddexp(log_sum, chunk_log_sum)
+
+    if not np.isfinite(log_sum):
+        return -np.inf
+
+    return float(log_sum - math.log(n_pairs))
+
+
 def fuzzy_entropy(time_series, sample_length=2, tolerance=None, n=2):
     """Calculate Fuzzy Entropy (FuzzyEn) using exponential membership function.
 
@@ -898,8 +994,14 @@ def fuzzy_entropy(time_series, sample_length=2, tolerance=None, n=2):
     fuzzyen : float
         Negative natural logarithm of the ratio of mean similarities for
         lengths sample_length + 1 and sample_length, in nats. Self-matches
-        are excluded. Returns 0.0 for a constant series (with the default
-        tolerance) and NaN if either mean similarity vanishes to zero.
+        are excluded. Returns 0.0 for a constant series. When the tolerance
+        is so tight that individual membership values ``exp(-d ** n)``
+        underflow to zero, the ratio is evaluated in the log domain with a
+        log-sum-exp reduction, so a finite value of the statistical
+        definition still yields a finite fuzzy entropy (relative accuracy
+        around machine precision). NaN is returned only when no pair
+        similarity is representable even in log form (the resulting entropy
+        is not a finite float).
 
     Raises
     ------
@@ -913,7 +1015,9 @@ def fuzzy_entropy(time_series, sample_length=2, tolerance=None, n=2):
     Warns
     -----
     RuntimeWarning
-        When either mean similarity vanishes to zero; the result is NaN.
+        When the fuzzy entropy cannot be represented as a finite float because
+        all similarity degrees lie beyond the floating-point range; the result
+        is NaN.
 
     References
     ----------
@@ -949,15 +1053,27 @@ def fuzzy_entropy(time_series, sample_length=2, tolerance=None, n=2):
     phi_m = _compute_phi(cent_m, n)
     phi_m1 = _compute_phi(cent_m1, n)
 
-    if phi_m1 == 0 or phi_m == 0:
+    # At ordinary tolerances the direct accumulation is accurate; keep the
+    # historical formula (and its exact results). If a mean similarity
+    # underflowed to exactly zero (typical for a tightened tolerance), recover
+    # the log-means with log-sum-exp instead of reporting NaN: the entropy is
+    # log(phi_m) - log(phi_m1), which stays finite whenever the definition is.
+    if phi_m > 0.0 and phi_m1 > 0.0:
+        return float(-np.log(phi_m1 / phi_m))
+
+    log_phi_m = math.log(phi_m) if phi_m > 0.0 else _compute_log_phi(cent_m, n)
+    log_phi_m1 = math.log(phi_m1) if phi_m1 > 0.0 else _compute_log_phi(cent_m1, n)
+    fuzzyen = log_phi_m - log_phi_m1
+
+    if not math.isfinite(fuzzyen):
         warnings.warn(
-            "Fuzzy similarity degrees vanished to zero. Returning NaN.",
+            "Fuzzy similarity degrees vanished beyond floating-point representation. Returning NaN.",
             RuntimeWarning,
             stacklevel=2,
         )
         return float(np.nan)
 
-    return float(-np.log(phi_m1 / phi_m))
+    return float(fuzzyen)
 
 
 def _validate_dispersion_params(  # noqa: PLR0913
