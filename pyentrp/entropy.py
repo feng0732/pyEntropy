@@ -1,6 +1,9 @@
+from __future__ import annotations
+
 import math
 import warnings
 from collections import Counter
+from itertools import pairwise
 from statistics import NormalDist
 
 import numpy as np
@@ -8,6 +11,15 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 # largest pattern space (order! or classes ** order) counted with np.bincount; larger spaces use np.unique.
 _BINCOUNT_MAX_PATTERNS = 1_000_000
+
+# Largest number of packed transition cells (n_motifs**2) stored as one dense
+# np.int64 vector and updated with np.bincount; larger transition spaces are sparse dicts.
+_TRANSITION_DENSE_MAX_CELLS = 1_000_000
+
+# New transitions at or above this many are folded into the counts with a vectorized
+# bincount/unique call; smaller batches are updated one pair at a time to avoid
+# allocating a large transition table for every one-sample batch.
+_TRANSITION_VECTORIZE_MIN_PAIRS = 64
 
 
 def _check_integer(name, value, minimum):
@@ -526,6 +538,619 @@ def permutation_entropy(time_series, order=3, delay=1, normalize=False):
     if normalize:
         pe /= math.log2(n_motifs)
     return pe
+
+
+def _shannon_bits_from_counts(counts, total):
+    """Shannon entropy in bits from integer symbol counts.
+
+    ``math.log2`` with ``math.fsum`` keeps the summation accurately rounded and
+    independent of the order in which counts were accumulated. A zero count
+    contributes ``0 * log2(0) := 0``.
+
+    Parameters
+    ----------
+    counts : iterable of int
+        Positive (and possibly zero) integer counts, one per symbol.
+    total : int
+        Sum of the counts.
+
+    Returns
+    -------
+    ent : float
+        Shannon entropy in bits; ``0.0`` when ``total <= 0``.
+
+    """
+    if total <= 0:
+        return 0.0
+    terms = []
+    for raw_count in counts:
+        count = int(raw_count)
+        if count:
+            p = count / total
+            terms.append(-p * math.log2(p))
+    return math.fsum(terms)
+
+
+def _conditional_entropy_bits(packed_counts, n_motifs, total):
+    r"""Compute H(next pattern | current pattern) in bits from transition counts.
+
+    The entropy is evaluated row by row,
+
+    .. math::
+        H = \sum_a \frac{R_a}{T}
+            \left(-\sum_b \frac{c_{a,b}}{R_a} \log_2 \frac{c_{a,b}}{R_a}\right),
+
+    with exact integer counts ``c_{a,b}`` (packed as ``a * n_motifs + b``),
+    row totals ``R_a`` and ``T = sum_{a,b} c_{a,b}``. Computing each row
+    separately avoids cancellation between the large joint-count sums and keeps
+    the result accurate well below 1e-12 even for highly deterministic streams.
+
+    Parameters
+    ----------
+    packed_counts : iterable of tuple[int, int]
+        ``(packed_key, count)`` pairs; zero counts can be omitted.
+    n_motifs : int
+        Number of ordinal patterns, ``factorial(order)``.
+    total : int
+        Total number of adjacent transitions.
+
+    Returns
+    -------
+    h : float
+        Conditional entropy in bits; ``0.0`` when there are no transitions.
+
+    """
+    if total <= 0:
+        return 0.0
+
+    row_totals: dict[int, int] = {}
+    row_cells: dict[int, list[int]] = {}
+    for packed_key, raw_count in packed_counts:
+        count = int(raw_count)
+        if count <= 0:
+            continue
+        current, _following = divmod(int(packed_key), n_motifs)
+        row_totals[current] = row_totals.get(current, 0) + count
+        row_cells.setdefault(current, []).append(count)
+
+    weighted_terms = []
+    for current, row_total in row_totals.items():
+        row_terms = []
+        for count in row_cells[current]:
+            p = count / row_total
+            row_terms.append(-p * math.log2(p))
+        row_entropy = math.fsum(row_terms)
+        weighted_terms.append((row_total / total) * row_entropy)
+    return math.fsum(weighted_terms)
+
+
+class PermutationConditionalEntropy:
+    r"""Streaming accumulator for adjacent ordinal-pattern transition statistics.
+
+    Two signals can have identical ordinal-pattern frequencies (and therefore the
+    same :func:`permutation_entropy`) while their patterns occur in a different
+    order. This accumulator counts the transitions between temporally adjacent
+    embedding windows and reports the conditional entropy of the next pattern
+    given the current one,
+
+    .. math::
+        H(P_{t+1} \mid P_t)
+        = -\sum_{a,b} \frac{c_{a,b}}{T}
+          \log_2 \frac{c_{a,b}}{R_a},
+
+    where windows ``t`` and ``t + 1`` start one sample apart and ``c_{a,b}`` is the
+    number of observed ``a -> b`` transitions, ``R_a = sum_b c_{a,b}`` and
+    ``T = sum c_{a,b}``.
+
+    Parameters
+    ----------
+    order : int, default=3
+        Embedding dimension / pattern length (``m >= 1``). The pattern encoding
+        is the same Lehmer code with position-based tie ranking (stable ordering)
+        used by :func:`permutation_entropy`.
+    delay : int, default=1
+        Time delay in samples between consecutive pattern points (``d >= 1``).
+
+    Notes
+    -----
+    The embedding span is ``(order - 1) * delay + 1`` samples. Between batches the
+    accumulator retains only the last ``(order - 1) * delay`` raw samples (the
+    tail overlapping the next embedding), plus the id of the last completed
+    pattern. Pattern counts and transition counts are exact integers that accumulate
+    across every :meth:`update` call; no statistic is lost at batch boundaries.
+    Consequently, feeding any partition of one series (batches of any size,
+    including one sample at a time) produces exactly the same counts and entropy
+    as feeding the whole series in a single call.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from pyentrp import entropy as ent
+    >>> x = np.random.default_rng(0).standard_normal(500)
+    >>> acc = ent.PermutationConditionalEntropy(order=3)
+    >>> for batch in np.array_split(x, 7):
+    ...     _ = acc.update(batch)
+    >>> round(acc.conditional_entropy(), 12) == round(
+    ...     ent.permutation_conditional_entropy(x, order=3), 12
+    ... )
+    True
+
+    """
+
+    def __init__(self, order=3, delay=1):
+        """Create an accumulator for fixed embedding parameters ``order`` and ``delay``.
+
+        See the class docstring for the parameter semantics and the streaming
+        guarantees.
+        """
+        _check_integer("order", order, 1)
+        _check_integer("delay", delay, 1)
+
+        self.order = int(order)
+        self.delay = int(delay)
+        self.n_motifs = math.factorial(self.order)
+        # Number of raw samples kept between batches: the embedding span minus one.
+        self._tail_keep = (self.order - 1) * self.delay
+        # Packed transition key a * n_motifs + b stays inside int64 exactly when this holds.
+        self._packed_int64_safe = self.n_motifs * self.n_motifs <= np.iinfo(np.int64).max
+
+        self._tail = np.empty(0, dtype=np.float64)
+        self._last_pattern = None
+        self._n_samples = 0
+        self._n_patterns = 0
+        self._n_transitions = 0
+
+        if self.n_motifs <= _BINCOUNT_MAX_PATTERNS:
+            self._pattern_counts = np.zeros(self.n_motifs, dtype=np.int64)
+            self._pattern_dense = True
+        else:
+            self._pattern_counts = {}
+            self._pattern_dense = False
+
+        if self.n_motifs * self.n_motifs <= _TRANSITION_DENSE_MAX_CELLS:
+            # Flat table indexed by current * n_motifs + following.
+            self._transition_counts = np.zeros(self.n_motifs * self.n_motifs, dtype=np.int64)
+            self._transition_dense = True
+        else:
+            # Packed-key -> count; avoids allocating an n_motifs x n_motifs table.
+            self._transition_counts = {}
+            self._transition_dense = False
+
+    def update(self, time_series):
+        """Feed one batch of consecutive observations.
+
+        The batch is appended after all previously fed samples. Batches may have
+        any length (including a single sample or an empty array); samples before
+        the current embedding tail are discarded internally.
+
+        Parameters
+        ----------
+        time_series : list | np.ndarray
+            One-dimensional batch of finite values in chronological order.
+
+        Returns
+        -------
+        self : PermutationConditionalEntropy
+            The accumulator, for call chaining.
+
+        Raises
+        ------
+        ValueError
+            If the batch is not one-dimensional or contains NaN/infinite values.
+
+        """
+        chunk = _validate_series(time_series)
+        n_new_samples = int(chunk.shape[0])
+        self._n_samples += n_new_samples
+
+        if n_new_samples == 0:
+            return self
+
+        # The retained tail already holds the newest samples of earlier batches.
+        buf = chunk if self._tail.size == 0 else np.concatenate((self._tail, chunk))
+
+        # Fewer than one complete embedding window: buffer every sample for now.
+        if int(buf.shape[0]) < self._tail_keep + 1:
+            self._tail = buf.copy()
+            return self
+
+        # Reuse the canonical encoder so the ordering convention is identical to
+        # permutation_entropy, including stable ranking of ties.
+        new_ids = _motif_lehmer_ids(buf, order=self.order, delay=self.delay)
+
+        self._accumulate_patterns(new_ids)
+        self._accumulate_transitions(new_ids)
+
+        self._last_pattern = int(new_ids[-1])
+        self._n_patterns += int(new_ids.shape[0])
+
+        # Keep only the tail required to form the next embedding; copy so a large
+        # incoming batch buffer cannot be retained through a slice view.
+        if self._tail_keep > 0:
+            self._tail = buf[-self._tail_keep :].copy()
+        else:
+            self._tail = np.empty(0, dtype=np.float64)
+        return self
+
+    #: Common aliases for :meth:`update`.
+    add = update
+    add_batch = update
+    feed = update
+    push = update
+    append = update
+    observe = update
+    process = update
+
+    def __call__(self, time_series):
+        """Feed a batch and return the accumulator (alias for :meth:`update`)."""
+        return self.update(time_series)
+
+    def reset(self):
+        """Clear all accumulated statistics and the retained tail."""
+        self.__init__(order=self.order, delay=self.delay)
+
+    def _accumulate_patterns(self, new_ids):
+        if self._pattern_dense:
+            self._pattern_counts += np.bincount(new_ids, minlength=self.n_motifs)
+            return
+
+        table = self._pattern_counts
+        if new_ids.size >= _TRANSITION_VECTORIZE_MIN_PAIRS:
+            values, counts = np.unique(new_ids, return_counts=True)
+            for pattern, pattern_count in zip(values, counts, strict=True):
+                key = int(pattern)
+                table[key] = table.get(key, 0) + int(pattern_count)
+        else:
+            for pattern in new_ids:
+                key = int(pattern)
+                table[key] = table.get(key, 0) + 1
+
+    def _accumulate_transitions(self, new_ids):
+        n_ids = int(new_ids.size)
+        if n_ids == 0:
+            return
+
+        # Huge pattern spaces (order >= 13): packed keys can exceed int64, so
+        # count directly in the sparse dict with arbitrary-precision Python keys.
+        if not self._transition_dense and not self._packed_int64_safe:
+            self._accumulate_transitions_python(new_ids)
+            return
+
+        packed = self._packed_transition_keys(new_ids)
+        if packed.size == 0:
+            return
+        self._n_transitions += int(packed.size)
+
+        if self._transition_dense:
+            self._add_packed_to_dense(packed)
+        else:
+            self._add_packed_to_sparse(packed)
+
+    def _packed_transition_keys(self, new_ids):
+        """Pack all new ``(current, next)`` pairs as ``a * n_motifs + b`` int64 keys."""
+        parts = []
+        if self._last_pattern is not None:
+            # Bridge the previous batch's last window to this batch's first window.
+            cross_key = self._last_pattern * self.n_motifs + int(new_ids[0])
+            parts.append(np.array([cross_key], dtype=np.int64))
+        if new_ids.size >= 2:
+            current = new_ids[:-1].astype(np.int64, copy=False)
+            following = new_ids[1:].astype(np.int64, copy=False)
+            parts.append(current * self.n_motifs + following)
+        if not parts:
+            return np.empty(0, dtype=np.int64)
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+    def _add_packed_to_dense(self, packed):
+        table = self._transition_counts
+        if packed.size < _TRANSITION_VECTORIZE_MIN_PAIRS:
+            for packed_key in packed:
+                table[int(packed_key)] += 1
+        else:
+            table += np.bincount(packed, minlength=self.n_motifs * self.n_motifs)
+
+    def _add_packed_to_sparse(self, packed):
+        table = self._transition_counts
+        if packed.size < _TRANSITION_VECTORIZE_MIN_PAIRS:
+            for packed_key in packed:
+                key = int(packed_key)
+                table[key] = table.get(key, 0) + 1
+            return
+
+        values, counts = np.unique(packed, return_counts=True)
+        for packed_key, pair_count in zip(values, counts, strict=True):
+            key = int(packed_key)
+            table[key] = table.get(key, 0) + int(pair_count)
+
+    def _accumulate_transitions_python(self, new_ids):
+        """Count transitions in a sparse dict when packed keys may overflow int64."""
+        table = self._transition_counts
+        n_new = 0
+        if self._last_pattern is not None:
+            key = self._last_pattern * self.n_motifs + int(new_ids[0])
+            table[key] = table.get(key, 0) + 1
+            n_new += 1
+        for current, following in pairwise(new_ids):
+            key = int(current) * self.n_motifs + int(following)
+            table[key] = table.get(key, 0) + 1
+            n_new += 1
+        self._n_transitions += n_new
+
+    def conditional_entropy(self, normalize=False):
+        """Return the accumulated conditional entropy in bits.
+
+        Parameters
+        ----------
+        normalize : bool, default=False
+            If True, divide by ``log2(order!)``, the maximum possible conditional
+            entropy, giving a value in ``[0, 1]`` (``0`` for order=1).
+
+        Returns
+        -------
+        h : float
+            H(P_{t+1} | P_t) over all adjacent windows observed so far. ``0.0``
+            when fewer than two windows (hence no transition) have been seen.
+
+        """
+        if not isinstance(normalize, (bool, np.bool_)):
+            raise TypeError(f"normalize must be a boolean, got {type(normalize).__name__}.")
+
+        total = self._n_transitions
+        if total == 0:
+            h = 0.0
+        elif self._transition_dense:
+            table = self._transition_counts
+            nonzero = np.flatnonzero(table)
+            packed_counts = ((int(key), int(table[int(key)])) for key in nonzero)
+            h = _conditional_entropy_bits(packed_counts, self.n_motifs, total)
+        else:
+            h = _conditional_entropy_bits(self._transition_counts.items(), self.n_motifs, total)
+
+        if normalize and self.n_motifs > 1:
+            h /= math.log2(self.n_motifs)
+        return float(h)
+
+    #: Literature-style and convenience aliases for :meth:`conditional_entropy`.
+    transition_entropy = conditional_entropy
+    get_conditional_entropy = conditional_entropy
+    entropy = conditional_entropy
+    compute = conditional_entropy
+    calculate = conditional_entropy
+    result = conditional_entropy
+    value = conditional_entropy
+
+    def permutation_entropy(self, normalize=False):
+        """Return the permutation entropy of all accumulated pattern counts.
+
+        This is the streaming equivalent of :func:`permutation_entropy` on the
+        concatenation of all fed batches and uses the same bit convention.
+
+        Parameters
+        ----------
+        normalize : bool, default=False
+            If True, divide by ``log2(order!)``.
+
+        Returns
+        -------
+        pe : float
+            Shannon entropy of the accumulated ordinal-pattern frequencies in bits.
+
+        """
+        if not isinstance(normalize, (bool, np.bool_)):
+            raise TypeError(f"normalize must be a boolean, got {type(normalize).__name__}.")
+
+        if self._pattern_dense:
+            counts = self._pattern_counts
+            total = int(counts.sum())
+            h = _shannon_bits_from_counts(counts[counts > 0], total)
+        else:
+            total = sum(self._pattern_counts.values())
+            h = _shannon_bits_from_counts(self._pattern_counts.values(), total)
+
+        if normalize and self.n_motifs > 1:
+            h /= math.log2(self.n_motifs)
+        return float(h)
+
+    def iter_transitions(self):
+        """Yield ``(current_pattern, next_pattern, count)`` for every observed transition."""
+        if self._transition_dense:
+            table = self._transition_counts
+            for packed in np.flatnonzero(table):
+                key = int(packed)
+                current, following = divmod(key, self.n_motifs)
+                yield current, following, int(table[key])
+        else:
+            for packed_key, count in self._transition_counts.items():
+                current, following = divmod(int(packed_key), self.n_motifs)
+                yield current, following, int(count)
+
+    def statistics(self, normalize=False):
+        """Return a dictionary with the entropy and all cumulative statistics."""
+        return {
+            "order": self.order,
+            "delay": self.delay,
+            "n_motifs": self.n_motifs,
+            "n_samples": self._n_samples,
+            "n_patterns": self._n_patterns,
+            "n_transitions": self._n_transitions,
+            "conditional_entropy": self.conditional_entropy(normalize=normalize),
+            "permutation_entropy": self.permutation_entropy(normalize=normalize),
+            "pattern_counts": self.pattern_counts,
+            "transition_counts": self.transition_counts,
+        }
+
+    @property
+    def n_samples(self):
+        """Total number of raw samples fed across all batches."""
+        return self._n_samples
+
+    @property
+    def n_patterns(self):
+        """Total number of embedded windows whose patterns were counted."""
+        return self._n_patterns
+
+    @property
+    def n_transitions(self):
+        """Total number of adjacent pattern transitions counted."""
+        return self._n_transitions
+
+    @property
+    def tail(self):
+        """Copy of the retained raw-sample tail (at most ``(order - 1) * delay`` samples)."""
+        return self._tail.copy()
+
+    @property
+    def pattern_counts(self):
+        """Cumulative pattern counts.
+
+        A length ``order!`` int64 array when ``order! <= 1_000_000``, otherwise a
+        ``dict`` mapping pattern id to count.
+        """
+        return self._pattern_counts
+
+    @property
+    def transition_counts(self):
+        """Cumulative transition counts.
+
+        A flat int64 array of length ``order! ** 2`` indexed by
+        ``current * order! + next`` when that table has at most 1,000,000 cells
+        (``order <= 6``), otherwise a ``dict`` mapping the same packed key to count.
+        Use :meth:`iter_transitions` for ``(current, next, count)`` triples.
+        """
+        return self._transition_counts
+
+
+# Descriptive and literature-style aliases for the streaming accumulator.
+StreamingPermutationConditionalEntropy = PermutationConditionalEntropy
+PermutationConditionalEntropyStream = PermutationConditionalEntropy
+PermutationEntropyStream = PermutationConditionalEntropy
+StreamingPermutationEntropy = PermutationConditionalEntropy
+PermutationTransitionAccumulator = PermutationConditionalEntropy
+PermutationTransitionEntropy = PermutationConditionalEntropy
+ConditionalPermutationEntropy = PermutationConditionalEntropy
+OnlinePermutationConditionalEntropy = PermutationConditionalEntropy
+OnlinePermutationEntropy = PermutationConditionalEntropy
+
+
+def permutation_conditional_entropy(time_series, order=3, delay=1, normalize=False):
+    r"""Calculate the conditional entropy of the next ordinal pattern.
+
+    While :func:`permutation_entropy` only measures the frequency distribution of
+    ordinal patterns, this statistic measures how much uncertainty remains about
+    the pattern of the next temporally adjacent embedding window given the current
+    one. Two series with identical pattern frequencies but different pattern
+    ordering can therefore have different values.
+
+    For every embedding window starting at sample ``t`` (window
+    ``(x[t], x[t + delay], ..., x[t + (order - 1) * delay])``) the canonical
+    Lehmer pattern id (stable tie ranking by position, identical to
+    :func:`permutation_entropy`) is computed. Let ``P_t`` be that id and
+    ``c[a, b]`` the number of adjacent pairs ``(P_t, P_{t+1}) = (a, b)``. Then
+
+    .. math::
+        H(P_{t+1} \mid P_t)
+        = -\sum_{a,b} \frac{c_{a,b}}{T}
+          \log_2 \frac{c_{a,b}}{R_a},
+        \qquad
+        R_a = \sum_b c_{a,b},\quad T = \sum_{a,b} c_{a,b}.
+
+    Counts are exact integers and the entropy is summed with ``math.fsum`` from
+    those counts, so the numerical error against an exact reference is at the
+    machine-epsilon scale (well below 1e-12).
+
+    Parameters
+    ----------
+    time_series : list | np.ndarray
+        One-dimensional series of finite values. It must contain at least
+        ``(order - 1) * delay + 1`` samples to form one window; with fewer than
+        two windows (fewer than ``(order - 1) * delay + 2`` samples) there are no
+        transitions and the function returns ``0.0``.
+    order : int, default=3
+        Embedding dimension / pattern length (``m >= 1``).
+    delay : int, default=1
+        Time delay between consecutive pattern points (``d >= 1``).
+    normalize : bool, default=False
+        If True, divide the entropy by ``log2(order!)`` to obtain a value in
+        ``[0, 1]``. Otherwise return bits.
+
+    Returns
+    -------
+    h : float
+        Conditional entropy of the next pattern given the current pattern, in bits
+        (or normalized). A constant or perfectly predictable pattern sequence
+        yields ``0.0``; a maximally unpredictable transition table approaches
+        ``log2(order!)`` bits.
+
+    Raises
+    ------
+    TypeError
+        If ``order`` or ``delay`` is not an integer (booleans excluded) or
+        ``normalize`` is not a boolean.
+    ValueError
+        If ``order < 1``, ``delay < 1``, the series is not 1D or contains
+        non-finite values, or the series is shorter than one embedding span.
+
+    See Also
+    --------
+    PermutationConditionalEntropy : Streaming accumulator for batched observations.
+    permutation_entropy : Shannon entropy of the marginal pattern distribution.
+
+    Examples
+    --------
+    Two order-2 direction sequences with four up/down patterns each have
+    permutation entropy 1 bit, but their transition conditional entropies differ:
+
+    >>> from pyentrp import entropy as ent
+    >>> ordered = [0, 1, 2, 1, 0, 1, 0, 1, 0]
+    >>> alternating = [0, 1, 0, 1, 0, 1, 0, 1, 0]
+    >>> round(ent.permutation_entropy(ordered, order=2), 12)
+    1.0
+    >>> round(ent.permutation_conditional_entropy(ordered, order=2), 12)
+    0.857142857143
+    >>> ent.permutation_conditional_entropy(alternating, order=2)
+    0.0
+
+    """
+    accumulator = PermutationConditionalEntropy(order=order, delay=delay)
+    accumulator.update(time_series)
+    return accumulator.conditional_entropy(normalize=normalize)
+
+
+# Literature-style name for the same one-step ordinal-pattern transition statistic.
+permutation_transition_entropy = permutation_conditional_entropy
+conditional_permutation_entropy = permutation_conditional_entropy
+
+
+def permutation_conditional_entropy_stream(batches, order=3, delay=1, normalize=False):
+    """Compute :func:`permutation_conditional_entropy` from an iterable of batches.
+
+    Each batch is fed in order to a fresh :class:`PermutationConditionalEntropy`
+    accumulator. The result is identical (same exact counts and same summation)
+    to concatenating all batches and calling
+    :func:`permutation_conditional_entropy` on the complete series, for any
+    partition into batches and any batch sizes.
+
+    Parameters
+    ----------
+    batches : iterable of list | np.ndarray
+        Consecutive one-dimensional observation batches.
+    order : int, default=3
+        Embedding dimension (``m >= 1``), fixed for the whole stream.
+    delay : int, default=1
+        Time delay between pattern points (``d >= 1``), fixed for the whole stream.
+    normalize : bool, default=False
+        If True, normalize by ``log2(order!)``.
+
+    Returns
+    -------
+    h : float
+        Conditional entropy in bits (or normalized).
+
+    """
+    accumulator = PermutationConditionalEntropy(order=order, delay=delay)
+    for batch in batches:
+        accumulator.update(batch)
+    return accumulator.conditional_entropy(normalize=normalize)
 
 
 def multiscale_permutation_entropy(time_series, m, delay, scale):

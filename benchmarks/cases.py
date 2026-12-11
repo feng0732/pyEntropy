@@ -78,6 +78,19 @@ def _benchmark_permutation_entropy_order_6(data: BenchmarkData):
     return ent.permutation_entropy(data.series, order=6)
 
 
+@bench("permutation_conditional_entropy (order 3)")
+def _benchmark_permutation_conditional_entropy_order_3(data: BenchmarkData):
+    return ent.permutation_conditional_entropy(data.series, order=3)
+
+
+@bench("PermutationConditionalEntropy stream (order 3, 1024 batches)")
+def _benchmark_permutation_conditional_entropy_stream(data: BenchmarkData):
+    accumulator = ent.PermutationConditionalEntropy(order=3)
+    for batch in np.array_split(data.series, max(1, data.series.size // 1024)):
+        accumulator.update(batch)
+    return accumulator.conditional_entropy()
+
+
 @bench("weighted_permutation_entropy (order 3)")
 def _benchmark_weighted_permutation_entropy_order_3(data: BenchmarkData):
     return ent.weighted_permutation_entropy(data.series, order=3)

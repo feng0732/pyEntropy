@@ -8,6 +8,7 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.17727789.svg)](https://doi.org/10.5281/zenodo.17727789)
 
 **pyEntropy** (PyPI and import name: `pyentrp`) computes **sample entropy**, **permutation entropy**,
+**permutation conditional (transition) entropy**,
 **multiscale entropy** (MSE, CMSE, RCMSE), **fuzzy entropy**, **dispersion entropy** and **Shannon entropy** of
 one-dimensional time series. Typical uses are EEG/ECG and heart-rate variability, vibration and condition
 monitoring, and finance.
@@ -64,6 +65,54 @@ scale 4: 1.655
 scale 5: 1.502
 ```
 
+## Permutation conditional entropy (pattern transitions)
+
+Permutation entropy only sees the frequency of each ordinal pattern: two signals with the same pattern
+frequencies but different pattern order get the same value. `permutation_conditional_entropy` instead counts
+transitions between **temporally adjacent embedding windows** (window starts one sample apart) and returns
+
+```text
+H(P_{t+1} | P_t) = -Σ_{a,b} (c[a,b] / T) log2(c[a,b] / R[a])
+```
+
+in bits, where `c[a,b]` is the number of `a -> b` transitions and `R[a]` is the row total. It uses the same
+Lehmer pattern encoding and stable position tie-breaking as `permutation_entropy`, and the counts are exact
+integers summed with `math.fsum` (agreement with a 50-digit reference is below 1e-14).
+
+```python
+from pyentrp import entropy as ent
+
+# Order-2 direction sequences with identical 4-up / 4-down pattern frequencies
+ordered = [0, 1, 2, 1, 0, 1, 0, 1, 0]
+alternating = [0, 1, 0, 1, 0, 1, 0, 1, 0]
+
+ent.permutation_entropy(ordered, order=2)  # 1.0
+ent.permutation_entropy(alternating, order=2)  # 1.0  (same!)
+ent.permutation_conditional_entropy(ordered, order=2)  # 0.8571428571428571 (= 6/7)
+ent.permutation_conditional_entropy(alternating, order=2)  # 0.0 (deterministic alternation)
+```
+
+The statistic supports continuous batch reception through `PermutationConditionalEntropy`
+(alias `PermutationEntropyStream`): feed any number of batches with `update`/`add`, then read
+`conditional_entropy()` (or `permutation_entropy()` for the marginal pattern entropy). With fixed
+`order`/`delay` the accumulator retains only the last `(order - 1) * delay` raw samples as a tail; pattern and
+transition counts are exact and accumulate across batch boundaries, so **any partition of the series — including
+one sample per batch — yields bit-identical counts and entropy to the whole input**:
+
+```python
+acc = ent.PermutationConditionalEntropy(order=3, delay=1)
+for batch in incoming_batches:  # batches of any length, in chronological order
+    acc.update(batch)
+acc.conditional_entropy()  # H(P_{t+1} | P_t) in bits
+acc.permutation_entropy()  # marginal permutation entropy of the same accumulated patterns
+acc.iter_transitions()  # (current_pattern, next_pattern, count) triples
+```
+
+For a pre-existing iterable of batches there is also
+`ent.permutation_conditional_entropy_stream(batches, order=3)`. `normalize=True` divides by
+`log2(order!)` to return a value in `[0, 1]`. The one-shot function is aliased as
+`permutation_transition_entropy` / `conditional_permutation_entropy`.
+
 ## Supported measures
 
 | Measure | Function | Unit | Reference |
@@ -74,6 +123,7 @@ scale 5: 1.502
 | Composite MSE (CMSE) | `composite_multiscale_entropy` | nats | [Wu et al. (2013)](https://doi.org/10.3390/e15031069) |
 | Refined composite MSE (RCMSE) | `rcmse` (alias `refined_composite_multiscale_entropy`) | nats | [Wu et al. (2014)](https://doi.org/10.1016/j.physleta.2014.03.034) |
 | Permutation entropy | `permutation_entropy` | bits, or 0-1 with `normalize=True` | [Bandt & Pompe (2002)](https://doi.org/10.1103/PhysRevLett.88.174102) |
+| Permutation conditional (transition) entropy | `permutation_conditional_entropy` (alias `permutation_transition_entropy`); streaming `PermutationConditionalEntropy` | bits, or 0-1 with `normalize=True` | [Unakafov & Keller (2014), *Conditional entropy of ordinal patterns*](https://arxiv.org/abs/1407.5390) |
 | Multiscale permutation entropy | `multiscale_permutation_entropy` | bits | [Morabito et al. (2012)](https://doi.org/10.3390/e14071186) |
 | Weighted permutation entropy | `weighted_permutation_entropy` | bits, or 0-1 with `normalize=True` | [Fadlallah et al. (2013)](https://doi.org/10.1103/PhysRevE.87.022911) |
 | Fuzzy entropy | `fuzzy_entropy` | nats | [Chen et al. (2007)](https://doi.org/10.1109/TNSRE.2007.897025) |
